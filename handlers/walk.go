@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -49,6 +50,14 @@ func InviteWalk(c echo.Context) error {
 			allowed[contactUserID] = true
 		}
 	}
+	// Also check reverse direction (contacts who added me)
+	reverseContacts, _ := querySupabaseDocuments(cfg, "contacts", "contactUserId", userID)
+	for _, contact := range reverseContacts {
+		ownerID, _ := contact["ownerId"].(string)
+		if ownerID != "" {
+			allowed[ownerID] = true
+		}
+	}
 	for _, id := range normalized {
 		if !allowed[id] {
 			return c.JSON(http.StatusForbidden, map[string]string{"error": "you can only invite your own contacts"})
@@ -85,10 +94,7 @@ func InviteWalk(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to create walk session"})
 	}
 
-	walkID := ""
-	if id, ok := walkDoc["$id"].(string); ok {
-		walkID = id
-	}
+	walkID := valueAsString(walkDoc["$id"])
 
 	notifiedCount := 0
 	for _, contactUserID := range normalized {
@@ -433,26 +439,172 @@ func GetActiveWalk(c echo.Context) error {
 	cfg := config.GetSupabaseConfig()
 
 	docs, _ := querySupabaseDocuments(cfg, "walk_sessions", "requesterId", userID)
-	for _, doc := range docs {
-		status, _ := doc["status"].(string)
-		if status == "pending" || status == "active" {
-			doc["role"] = "requester"
-			return c.JSON(http.StatusOK, doc)
+	if doc := pickLatestWalkByStatus(docs, "active", "pending"); doc != nil {
+		doc["role"] = "requester"
+		if walkID := valueAsString(doc["$id"]); walkID != "" {
+			doc["walkId"] = walkID
 		}
+		return c.JSON(http.StatusOK, doc)
 	}
 
 	docs, _ = querySupabaseDocuments(cfg, "walk_sessions", "accepterId", userID)
-	for _, doc := range docs {
-		status, _ := doc["status"].(string)
-		if status == "active" {
-			doc["role"] = "accepter"
-			return c.JSON(http.StatusOK, doc)
+	if doc := pickLatestWalkByStatus(docs, "active"); doc != nil {
+		doc["role"] = "accepter"
+		if walkID := valueAsString(doc["$id"]); walkID != "" {
+			doc["walkId"] = walkID
 		}
+		return c.JSON(http.StatusOK, doc)
+	}
+
+	inviteDocs, _ := queryPendingWalkInvitesForUser(cfg, userID)
+	if invite := pickLatestInvite(inviteDocs); invite != nil {
+		invite["role"] = "invitee"
+		if walkID := valueAsString(invite["$id"]); walkID != "" {
+			invite["walkId"] = walkID
+		}
+		requesterID := valueAsString(invite["requesterId"])
+		if requesterID != "" {
+			if requesterProfile, _ := queryProfileByUserID(cfg, requesterID); requesterProfile != nil {
+				if requesterName, ok := requesterProfile["name"].(string); ok && strings.TrimSpace(requesterName) != "" {
+					invite["requesterName"] = requesterName
+				}
+			}
+		}
+		return c.JSON(http.StatusOK, invite)
 	}
 
 	return c.JSON(http.StatusOK, map[string]interface{}{
 		"active": false,
 	})
+}
+
+func queryPendingWalkInvitesForUser(cfg *config.Config, userID string) ([]map[string]interface{}, error) {
+	params := url.Values{}
+	params.Set("status", "eq.pending")
+	params.Set("invited_ids", fmt.Sprintf("cs.{%s}", userID))
+	params.Set("select", "*")
+	params.Set("limit", "50")
+
+	resp, err := doSupabaseServiceRequest(cfg, http.MethodGet, "walk_sessions", params, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("Supabase error (%d) while fetching pending invites", resp.StatusCode)
+	}
+
+	rows, err := decodeRows(resp)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]map[string]interface{}, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, toAppData("walk_sessions", row))
+	}
+	return result, nil
+}
+
+func pickLatestWalkByStatus(docs []map[string]interface{}, statuses ...string) map[string]interface{} {
+	if len(docs) == 0 || len(statuses) == 0 {
+		return nil
+	}
+
+	for _, desiredStatus := range statuses {
+		var best map[string]interface{}
+		var bestTime time.Time
+		for _, doc := range docs {
+			status := valueAsString(doc["status"])
+			if status != desiredStatus {
+				continue
+			}
+			startedAt := parseRFC3339(valueAsString(doc["startedAt"]))
+			if best == nil || startedAt.After(bestTime) {
+				best = doc
+				bestTime = startedAt
+			}
+		}
+		if best != nil {
+			return best
+		}
+	}
+	return nil
+}
+
+func pickLatestInvite(docs []map[string]interface{}) map[string]interface{} {
+	var best map[string]interface{}
+	var bestTime time.Time
+
+	for _, doc := range docs {
+		if valueAsString(doc["status"]) != "pending" {
+			continue
+		}
+		if strings.TrimSpace(valueAsString(doc["accepterId"])) != "" {
+			continue
+		}
+		startedAt := parseRFC3339(valueAsString(doc["startedAt"]))
+		if best == nil || startedAt.After(bestTime) {
+			best = doc
+			bestTime = startedAt
+		}
+	}
+	return best
+}
+
+func parseRFC3339(value string) time.Time {
+	if strings.TrimSpace(value) == "" {
+		return time.Time{}
+	}
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed
+}
+
+func valueAsString(value interface{}) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(v)
+	case fmt.Stringer:
+		return strings.TrimSpace(v.String())
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%d", int64(v))
+		}
+		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	case float32:
+		if v == float32(int64(v)) {
+			return fmt.Sprintf("%d", int64(v))
+		}
+		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	case int:
+		return fmt.Sprintf("%d", v)
+	case int64:
+		return fmt.Sprintf("%d", v)
+	case int32:
+		return fmt.Sprintf("%d", v)
+	case int16:
+		return fmt.Sprintf("%d", v)
+	case int8:
+		return fmt.Sprintf("%d", v)
+	case uint:
+		return fmt.Sprintf("%d", v)
+	case uint64:
+		return fmt.Sprintf("%d", v)
+	case uint32:
+		return fmt.Sprintf("%d", v)
+	case uint16:
+		return fmt.Sprintf("%d", v)
+	case uint8:
+		return fmt.Sprintf("%d", v)
+	default:
+		return strings.TrimSpace(fmt.Sprintf("%v", v))
+	}
 }
 
 func extractStringArray(doc map[string]interface{}, key string) []string {
