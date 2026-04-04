@@ -176,6 +176,9 @@ func LocationWebSocket(c echo.Context) error {
 		locMsg.UserID = userID
 		locMsg.Name = userName
 
+		// Persist to database (async, non-blocking)
+		go PersistLocationAsync(config.GetSupabaseConfig(), userID, userName, locMsg.Lat, locMsg.Lng, locMsg.Accuracy)
+
 		// Broadcast to all contacts of this user
 		broadcastToContacts(userID, locMsg)
 	}

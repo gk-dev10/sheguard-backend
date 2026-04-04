@@ -50,6 +50,15 @@ var appToDBFieldMap = map[string]map[string]string{
 		"startedAt":   "started_at",
 		"endedAt":     "ended_at",
 	},
+	"user_locations": {
+		"$id":       "user_id",
+		"userId":    "user_id",
+		"lat":       "lat",
+		"lng":       "lng",
+		"accuracy":  "accuracy",
+		"name":      "name",
+		"updatedAt": "updated_at",
+	},
 }
 
 func fieldToDB(table, field string) string {
@@ -218,6 +227,42 @@ func createSupabaseDocument(cfg *config.Config, table string, data map[string]in
 		return nil, fmt.Errorf("empty create response")
 	}
 	return toAppData(table, rows[0]), nil
+}
+
+// upsertSupabaseDocument performs an INSERT with ON CONFLICT UPDATE (merge-duplicates).
+func upsertSupabaseDocument(cfg *config.Config, table string, data map[string]interface{}) error {
+	if cfg == nil || cfg.SupabaseURL == "" || cfg.SupabaseServiceRoleKey == "" {
+		return fmt.Errorf("supabase config missing")
+	}
+
+	dbData := toDBData(table, data)
+	raw, err := json.Marshal(dbData)
+	if err != nil {
+		return err
+	}
+
+	u := supabaseRestBase(cfg) + "/" + table
+	req, err := http.NewRequest("POST", u, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("apikey", cfg.SupabaseServiceRoleKey)
+	req.Header.Set("Authorization", "Bearer "+cfg.SupabaseServiceRoleKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Prefer", "resolution=merge-duplicates")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("Supabase upsert error (%d): %s", resp.StatusCode, string(body))
+	}
+	return nil
 }
 
 func updateSupabaseDocument(cfg *config.Config, table, docID string, data map[string]interface{}) (map[string]interface{}, error) {

@@ -65,6 +65,10 @@ func main() {
 	api.POST("/walk/cancel/:id", handlers.CancelWalk)
 	api.GET("/walk/active", handlers.GetActiveWalk)
 
+	// Location (persisted)
+	api.POST("/location", handlers.SaveLocation)
+	api.GET("/contacts/locations", handlers.GetContactLocations)
+
 	// --------------- WebSocket (location) ---------------
 	e.GET("/ws/location", handlers.LocationWebSocket)
 
