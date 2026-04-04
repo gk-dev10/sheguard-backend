@@ -94,10 +94,14 @@ func TriggerSOS(c echo.Context) error {
 		}
 
 		// Send push notification
-		go services.SendPushToUser(contactUserID, services.FCMNotification{
-			Title: "🆘 SOS Alert!",
-			Body:  fmt.Sprintf("%s needs help! Tap to view their location.", triggerName),
-		}, notifData)
+		go func(cuid, ctype string) {
+			if err := services.SendPushToUser(cuid, services.FCMNotification{
+				Title: "🆘 SOS Alert!",
+				Body:  fmt.Sprintf("%s needs help! Tap to view their location.", triggerName),
+			}, notifData); err != nil {
+				log.Printf("SOS: failed to send push to %s: %v", cuid, err)
+			}
+		}(contactUserID, contactType)
 
 		// Also send via WebSocket for in-app users
 		go BroadcastToUser(contactUserID, map[string]interface{}{

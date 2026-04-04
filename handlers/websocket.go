@@ -187,20 +187,32 @@ func LocationWebSocket(c echo.Context) error {
 func broadcastToContacts(userID string, msg LocationMessage) {
 	cfg := config.GetSupabaseConfig()
 
-	// Get contacts for this user
-	contacts, err := querySupabaseDocuments(cfg, "contacts", "ownerId", userID)
-	if err != nil {
-		return
+	// Collect all contactUserIDs from both directions of the relationship
+	recipients := make(map[string]bool)
+
+	// Direction 1: user owns the contact row
+	contacts, _ := querySupabaseDocuments(cfg, "contacts", "ownerId", userID)
+	for _, c := range contacts {
+		if id, _ := c["contactUserId"].(string); id != "" {
+			recipients[id] = true
+		}
+	}
+
+	// Direction 2: user is someone else's contact
+	reverseContacts, _ := querySupabaseDocuments(cfg, "contacts", "contactUserId", userID)
+	for _, c := range reverseContacts {
+		if id, _ := c["ownerId"].(string); id != "" {
+			recipients[id] = true
+		}
 	}
 
 	pool.RLock()
 	defer pool.RUnlock()
 
-	for _, contact := range contacts {
-		contactUserID, _ := contact["contactUserId"].(string)
-		if conn, ok := pool.connections[contactUserID]; ok {
+	for recipientID := range recipients {
+		if conn, ok := pool.connections[recipientID]; ok {
 			if err := conn.SendJSON(msg); err != nil {
-				log.Printf("WS: failed to send to %s: %v", contactUserID, err)
+				log.Printf("WS: failed to send to %s: %v", recipientID, err)
 			}
 		}
 	}
@@ -209,20 +221,32 @@ func broadcastToContacts(userID string, msg LocationMessage) {
 // sendOnlineContacts sends a list of currently online contacts to the user.
 func sendOnlineContacts(ci *ConnInfo) {
 	cfg := config.GetSupabaseConfig()
-	contacts, err := querySupabaseDocuments(cfg, "contacts", "ownerId", ci.UserID)
-	if err != nil {
-		return
+
+	// Collect contact user IDs from both directions
+	peerIDs := make(map[string]bool)
+
+	contacts, _ := querySupabaseDocuments(cfg, "contacts", "ownerId", ci.UserID)
+	for _, c := range contacts {
+		if id, _ := c["contactUserId"].(string); id != "" {
+			peerIDs[id] = true
+		}
+	}
+
+	reverseContacts, _ := querySupabaseDocuments(cfg, "contacts", "contactUserId", ci.UserID)
+	for _, c := range reverseContacts {
+		if id, _ := c["ownerId"].(string); id != "" {
+			peerIDs[id] = true
+		}
 	}
 
 	pool.RLock()
 	defer pool.RUnlock()
 
 	onlineList := make([]map[string]string, 0)
-	for _, contact := range contacts {
-		contactUserID, _ := contact["contactUserId"].(string)
-		if conn, ok := pool.connections[contactUserID]; ok {
+	for peerID := range peerIDs {
+		if conn, ok := pool.connections[peerID]; ok {
 			onlineList = append(onlineList, map[string]string{
-				"userId": contactUserID,
+				"userId": peerID,
 				"name":   conn.Name,
 			})
 		}
