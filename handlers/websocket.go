@@ -176,6 +176,11 @@ func LocationWebSocket(c echo.Context) error {
 			continue
 		}
 
+		// Ignore heartbeat/control frames from clients.
+		if locMsg.Type != "" && locMsg.Type != "location_update" {
+			continue
+		}
+
 		locMsg.UserID = userID
 		locMsg.Name = userName
 
