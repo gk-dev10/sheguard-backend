@@ -22,6 +22,8 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
+const wsPingInterval = 8 * time.Second
+
 func isAllowedWSOrigin(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
@@ -139,12 +141,13 @@ func LocationWebSocket(c echo.Context) error {
 		log.Printf("WS: user %s disconnected. Total: %d", userID, total)
 	}()
 
-	// Start ping ticker
-	ticker := time.NewTicker(30 * time.Second)
+	// Keep the upstream connection active; some proxies close idle WS quickly.
+	ticker := time.NewTicker(wsPingInterval)
 	defer ticker.Stop()
 	go func() {
 		for range ticker.C {
 			connInfo.mu.Lock()
+			_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := ws.WriteMessage(websocket.PingMessage, nil); err != nil {
 				connInfo.mu.Unlock()
 				_ = ws.Close()
