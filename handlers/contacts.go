@@ -1,12 +1,92 @@
 package handlers
 
 import (
+	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/labstack/echo/v4"
 	"github.com/sheguard/backend/config"
 )
+
+func queryProfileByPhoneFlexible(cfg *config.Config, rawPhone string) (map[string]interface{}, error) {
+	normalized := normalizePhoneInput(rawPhone)
+	if normalized == "" {
+		return nil, fmt.Errorf("phone is required")
+	}
+
+	digits := normalizePhoneDigits(normalized)
+	seen := map[string]struct{}{}
+	candidates := make([]string, 0, 5)
+	addCandidate := func(v string) {
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		candidates = append(candidates, v)
+	}
+
+	addCandidate(normalized)
+	addCandidate(strings.TrimPrefix(normalized, "+"))
+	if digits != "" {
+		addCandidate(digits)
+		addCandidate("+" + digits)
+	}
+	if len(digits) >= 10 {
+		last10 := digits[len(digits)-10:]
+		addCandidate(last10)
+		addCandidate("+91" + last10)
+	}
+
+	for _, candidate := range candidates {
+		profile, err := querySupabaseDocumentByField(cfg, "profiles", "phone", candidate)
+		if err == nil && profile != nil {
+			return profile, nil
+		}
+	}
+
+	if len(digits) >= 5 {
+		tail := digits
+		if len(tail) > 6 {
+			tail = tail[len(tail)-6:]
+		}
+
+		params := url.Values{}
+		params.Set("select", "*")
+		params.Set("phone", "ilike.*"+tail+"*")
+		params.Set("limit", "100")
+
+		resp, err := doSupabaseServiceRequest(cfg, "GET", "profiles", params, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode >= 400 {
+			body, _ := io.ReadAll(resp.Body)
+			return nil, fmt.Errorf("Supabase error (%d): %s", resp.StatusCode, string(body))
+		}
+
+		rows, err := decodeRows(resp)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			profile := toAppData("profiles", row)
+			storedPhone, _ := profile["phone"].(string)
+			if isSamePhoneNumber(storedPhone, normalized) {
+				return profile, nil
+			}
+		}
+	}
+
+	return nil, fmt.Errorf("not found")
+}
 
 // GetContacts lists all contacts for the current user.
 func GetContacts(c echo.Context) error {
@@ -57,7 +137,8 @@ func AddContact(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 	}
 
-	if strings.TrimSpace(input.Phone) == "" {
+	normalizedPhone := normalizePhoneInput(input.Phone)
+	if normalizedPhone == "" {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "phone number is required"})
 	}
 
@@ -71,7 +152,7 @@ func AddContact(c echo.Context) error {
 	}
 
 	// Find user by phone number in profiles collection
-	targetProfile, err := querySupabaseDocumentByField(cfg, "profiles", "phone", strings.TrimSpace(input.Phone))
+	targetProfile, err := queryProfileByPhoneFlexible(cfg, normalizedPhone)
 	if err != nil || targetProfile == nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "no user found with this phone number"})
 	}
@@ -229,7 +310,7 @@ func SearchUserByPhone(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "phone query param is required"})
 	}
 
-	profile, err := querySupabaseDocumentByField(cfg, "profiles", "phone", strings.TrimSpace(phone))
+	profile, err := queryProfileByPhoneFlexible(cfg, phone)
 	if err != nil || profile == nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "no user found"})
 	}

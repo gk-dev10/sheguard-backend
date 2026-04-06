@@ -45,6 +45,8 @@ func SaveLocation(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to save location"})
 	}
 
+	go maybeAutoCompleteWalkForAccepter(cfg, userID, input.Lat, input.Lng)
+
 	return c.JSON(http.StatusOK, map[string]string{"message": "location saved"})
 }
 
@@ -113,7 +115,9 @@ func PersistLocationAsync(cfg *config.Config, userID, name string, lat, lng, acc
 		"updatedAt": time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		log.Printf("Location: async persist failed for %s: %v", userID, err)
+		return
 	}
+	maybeAutoCompleteWalkForAccepter(cfg, userID, lat, lng)
 }
 
 // formatFloat is a helper for formatting floats in notification data.

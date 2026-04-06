@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -72,51 +73,46 @@ func InviteWalk(c echo.Context) error {
 		}
 	}
 
-	requesterProfile, _ := queryProfileByUserID(cfg, userID)
-	requesterName := "Someone"
-	if requesterProfile != nil {
-		if name, ok := requesterProfile["name"].(string); ok {
-			requesterName = name
+	// Also check if the user is an accepter in an active walk
+	accepterDocs, _ := querySupabaseDocuments(cfg, "walk_sessions", "accepterId", userID)
+	for _, doc := range accepterDocs {
+		status, _ := doc["status"].(string)
+		if status == "active" {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "you are already participating in an active walk"})
 		}
 	}
 
+	requesterName, _ := resolveWalkNames(cfg, userID, "")
+
 	walkData := map[string]interface{}{
 		"requesterId": userID,
-		"accepterId":  "",
 		"invitedIds":  normalized,
 		"status":      "pending",
 		"startedAt":   time.Now().UTC().Format(time.RFC3339),
-		"endedAt":     "",
 	}
 
 	walkDoc, err := createSupabaseDocument(cfg, "walk_sessions", walkData)
 	if err != nil {
+		log.Printf("Walk: create session failed for requester %s: %v", userID, err)
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to create walk session"})
 	}
 
 	walkID := valueAsString(walkDoc["$id"])
 
+	inviteEvent := buildWalkEvent("walk_invite", walkID, walkEventOptions{
+		Status:        walkStatusPending,
+		RequesterID:   userID,
+		RequesterName: requesterName,
+		ActorID:       userID,
+		ActorName:     requesterName,
+	})
+
 	notifiedCount := 0
 	for _, contactUserID := range normalized {
-		notifData := services.FCMData{
-			"type":          "walk_invite",
-			"walkId":        walkID,
-			"requesterId":   userID,
-			"requesterName": requesterName,
-		}
-
-		go services.SendPushToUser(contactUserID, services.FCMNotification{
-			Title: "?? Walk With Me",
+		notifyWalkEvent(contactUserID, services.FCMNotification{
+			Title: "Walk Invite",
 			Body:  fmt.Sprintf("%s wants you to walk with them!", requesterName),
-		}, notifData)
-
-		go BroadcastToUser(contactUserID, map[string]interface{}{
-			"type":          "walk_invite",
-			"walkId":        walkID,
-			"requesterId":   userID,
-			"requesterName": requesterName,
-		})
-
+		}, inviteEvent)
 		notifiedCount++
 	}
 
@@ -139,62 +135,74 @@ func AcceptWalk(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "walk ID is required"})
 	}
 
-	walkDoc, err := getSupabaseDocument(cfg, "walk_sessions", walkID)
-	if err != nil {
-		return c.JSON(http.StatusNotFound, map[string]string{"error": "walk session not found"})
-	}
+	var (
+		requesterID   string
+		requesterName string
+		accepterName  string
+		updated       bool
+	)
 
-	status, _ := walkDoc["status"].(string)
-	if status != "pending" {
-		return c.JSON(http.StatusConflict, map[string]string{"error": "walk can only be accepted while pending"})
-	}
+	err := withWalkLock(walkID, func() error {
+		walkDoc, err := getSupabaseDocument(cfg, "walk_sessions", walkID)
+		if err != nil {
+			return &walkHTTPError{Status: http.StatusNotFound, Message: "walk session not found"}
+		}
 
-	invitedIDs := extractStringArray(walkDoc, "invitedIds")
-	if !containsString(invitedIDs, userID) {
-		return c.JSON(http.StatusForbidden, map[string]string{"error": "you are not invited to this walk"})
-	}
+		status := valueAsString(walkDoc["status"])
+		existingAccepterID := valueAsString(walkDoc["accepterId"])
+		invitedIDs := extractStringArray(walkDoc, "invitedIds")
+		invited := containsString(invitedIDs, userID)
 
-	existingAccepterID, _ := walkDoc["accepterId"].(string)
-	if strings.TrimSpace(existingAccepterID) != "" {
-		return c.JSON(http.StatusConflict, map[string]string{"error": "walk has already been accepted"})
-	}
+		decision := decideAcceptTransition(status, existingAccepterID, userID, invited)
+		if decision.Idempotent {
+			requesterID = valueAsString(walkDoc["requesterId"])
+			requesterName, accepterName = resolveWalkNames(cfg, requesterID, userID)
+			return nil
+		}
+		if !decision.AllowUpdate {
+			return &walkHTTPError{Status: decision.HTTPStatus, Message: decision.ErrMessage}
+		}
 
-	_, err = updateSupabaseDocument(cfg, "walk_sessions", walkID, map[string]interface{}{
-		"accepterId": userID,
-		"status":     "active",
+		if _, err := updateSupabaseDocument(cfg, "walk_sessions", walkID, map[string]interface{}{
+			"accepterId": userID,
+			"status":     walkStatusActive,
+		}); err != nil {
+			return err
+		}
+
+		requesterID = valueAsString(walkDoc["requesterId"])
+		requesterName, accepterName = resolveWalkNames(cfg, requesterID, userID)
+		updated = true
+		return nil
 	})
 	if err != nil {
+		var httpErr *walkHTTPError
+		if errors.As(err, &httpErr) {
+			return c.JSON(httpErr.Status, map[string]string{"error": httpErr.Message})
+		}
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to accept walk"})
 	}
 
-	accepterProfile, _ := queryProfileByUserID(cfg, userID)
-	accepterName := "Someone"
-	if accepterProfile != nil {
-		if name, ok := accepterProfile["name"].(string); ok {
-			accepterName = name
-		}
+	if updated {
+		event := buildWalkEvent("walk_accepted", walkID, walkEventOptions{
+			Status:        walkStatusActive,
+			RequesterID:   requesterID,
+			RequesterName: requesterName,
+			AccepterID:    userID,
+			AccepterName:  accepterName,
+			ActorID:       userID,
+			ActorName:     accepterName,
+			Extra: map[string]interface{}{
+				"accepterId":   userID,
+				"accepterName": accepterName,
+			},
+		})
+		notifyWalkEvent(requesterID, services.FCMNotification{
+			Title: "Walk Accepted",
+			Body:  fmt.Sprintf("%s is now walking with you!", accepterName),
+		}, event)
+		log.Printf("Walk: accepted by %s (%s), walkId=%s", userID, accepterName, walkID)
 	}
-
-	requesterID, _ := walkDoc["requesterId"].(string)
-
-	go services.SendPushToUser(requesterID, services.FCMNotification{
-		Title: "? Walk Accepted!",
-		Body:  fmt.Sprintf("%s is now walking with you!", accepterName),
-	}, services.FCMData{
-		"type":         "walk_accepted",
-		"walkId":       walkID,
-		"accepterId":   userID,
-		"accepterName": accepterName,
-	})
-
-	go BroadcastToUser(requesterID, map[string]interface{}{
-		"type":         "walk_accepted",
-		"walkId":       walkID,
-		"accepterId":   userID,
-		"accepterName": accepterName,
-	})
-
-	log.Printf("Walk: accepted by %s (%s), walkId=%s", userID, accepterName, walkID)
 
 	return c.JSON(http.StatusOK, map[string]string{
 		"message": "walk accepted",
@@ -227,7 +235,7 @@ func RejectWalk(c echo.Context) error {
 		return c.JSON(http.StatusForbidden, map[string]string{"error": "you are not invited to this walk"})
 	}
 
-	requesterID, _ := walkDoc["requesterId"].(string)
+	requesterID := valueAsString(walkDoc["requesterId"])
 
 	rejectorProfile, _ := queryProfileByUserID(cfg, userID)
 	rejectorName := "Someone"
@@ -249,27 +257,36 @@ func RejectWalk(c echo.Context) error {
 		newStatus = "cancelled"
 	}
 
-	_, err = updateSupabaseDocument(cfg, "walk_sessions", walkID, map[string]interface{}{
+	updateData := map[string]interface{}{
 		"invitedIds": remainingIDs,
 		"status":     newStatus,
-		"endedAt": func() string {
-			if newStatus == "cancelled" {
-				return time.Now().UTC().Format(time.RFC3339)
-			}
-			return ""
-		}(),
-	})
+	}
+	if newStatus == walkStatusCancelled {
+		updateData["endedAt"] = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	_, err = updateSupabaseDocument(cfg, "walk_sessions", walkID, updateData)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to reject walk"})
 	}
 
-	go BroadcastToUser(requesterID, map[string]interface{}{
-		"type":         "walk_rejected",
-		"walkId":       walkID,
-		"rejectorId":   userID,
-		"rejectorName": rejectorName,
-		"newStatus":    newStatus,
+	requesterName, _ := resolveWalkNames(cfg, requesterID, "")
+	event := buildWalkEvent("walk_rejected", walkID, walkEventOptions{
+		Status:        newStatus,
+		RequesterID:   requesterID,
+		RequesterName: requesterName,
+		ActorID:       userID,
+		ActorName:     rejectorName,
+		Extra: map[string]interface{}{
+			"rejectorId":   userID,
+			"rejectorName": rejectorName,
+			"newStatus":    newStatus,
+		},
 	})
+	notifyWalkEvent(requesterID, services.FCMNotification{
+		Title: "Walk Invite Update",
+		Body:  fmt.Sprintf("%s declined your walk invite.", rejectorName),
+	}, event)
 
 	log.Printf("Walk: rejected by %s (%s), walkId=%s, remaining=%d", userID, rejectorName, walkID, len(remainingIDs))
 
@@ -289,60 +306,91 @@ func CompleteWalk(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "walk ID is required"})
 	}
 
-	walkDoc, err := getSupabaseDocument(cfg, "walk_sessions", walkID)
-	if err != nil {
-		return c.JSON(http.StatusNotFound, map[string]string{"error": "walk session not found"})
-	}
+	var (
+		requesterID   string
+		accepterID    string
+		requesterName string
+		accepterName  string
+		updated       bool
+	)
 
-	requesterID, _ := walkDoc["requesterId"].(string)
-	accepterID, _ := walkDoc["accepterId"].(string)
-	status, _ := walkDoc["status"].(string)
-	if status != "active" {
-		return c.JSON(http.StatusConflict, map[string]string{"error": "walk is not active"})
-	}
-	if userID != requesterID && userID != accepterID {
-		return c.JSON(http.StatusForbidden, map[string]string{"error": "you are not part of this walk"})
-	}
+	err := withWalkLock(walkID, func() error {
+		walkDoc, err := getSupabaseDocument(cfg, "walk_sessions", walkID)
+		if err != nil {
+			return &walkHTTPError{Status: http.StatusNotFound, Message: "walk session not found"}
+		}
 
-	_, err = updateSupabaseDocument(cfg, "walk_sessions", walkID, map[string]interface{}{
-		"status":  "completed",
-		"endedAt": time.Now().UTC().Format(time.RFC3339),
+		requesterID = valueAsString(walkDoc["requesterId"])
+		accepterID = valueAsString(walkDoc["accepterId"])
+		if userID != requesterID && userID != accepterID {
+			return &walkHTTPError{Status: http.StatusForbidden, Message: "you are not part of this walk"}
+		}
+
+		status := valueAsString(walkDoc["status"])
+		decision := decideCompleteTransition(status)
+		if decision.Idempotent {
+			requesterName, accepterName = resolveWalkNames(cfg, requesterID, accepterID)
+			return nil
+		}
+		if !decision.AllowUpdate {
+			return &walkHTTPError{Status: decision.HTTPStatus, Message: decision.ErrMessage}
+		}
+
+		if _, err := updateSupabaseDocument(cfg, "walk_sessions", walkID, map[string]interface{}{
+			"status":  walkStatusCompleted,
+			"endedAt": time.Now().UTC().Format(time.RFC3339),
+		}); err != nil {
+			return err
+		}
+
+		requesterName, accepterName = resolveWalkNames(cfg, requesterID, accepterID)
+		updated = true
+		return nil
 	})
 	if err != nil {
+		var httpErr *walkHTTPError
+		if errors.As(err, &httpErr) {
+			return c.JSON(httpErr.Status, map[string]string{"error": httpErr.Message})
+		}
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to complete walk"})
 	}
 
-	completerProfile, _ := queryProfileByUserID(cfg, userID)
-	completerName := "Someone"
-	if completerProfile != nil {
-		if name, ok := completerProfile["name"].(string); ok {
-			completerName = name
+	if updated {
+		completerName := requesterName
+		if userID == accepterID {
+			completerName = accepterName
 		}
-	}
+		otherUserID := requesterID
+		if userID == requesterID {
+			otherUserID = accepterID
+		}
 
-	otherUserID := requesterID
-	if userID == requesterID {
-		otherUserID = accepterID
-	}
+		event := buildWalkEvent("walk_completed", walkID, walkEventOptions{
+			Status:           walkStatusCompleted,
+			RequesterID:      requesterID,
+			RequesterName:    requesterName,
+			AccepterID:       accepterID,
+			AccepterName:     accepterName,
+			ActorID:          userID,
+			ActorName:        completerName,
+			CompletionReason: walkCompletionManual,
+			Extra: map[string]interface{}{
+				"completedBy":   userID,
+				"completerName": completerName,
+			},
+		})
 
-	if otherUserID != "" {
-		go services.SendPushToUser(otherUserID, services.FCMNotification{
-			Title: "?? Walk Completed",
+		notifyWalkEvent(otherUserID, services.FCMNotification{
+			Title: "Walk Completed",
 			Body:  fmt.Sprintf("%s has arrived safely!", completerName),
-		}, services.FCMData{
-			"type":   "walk_completed",
-			"walkId": walkID,
-		})
-
-		go BroadcastToUser(otherUserID, map[string]interface{}{
-			"type":          "walk_completed",
-			"walkId":        walkID,
-			"completedBy":   userID,
-			"completerName": completerName,
-		})
+		}, event)
+		go func() {
+			if err := BroadcastToUser(userID, event); err != nil {
+				log.Printf("Walk: failed to broadcast completion event to completer %s: %v", userID, err)
+			}
+		}()
+		log.Printf("Walk: completed by %s, walkId=%s", userID, walkID)
 	}
-
-	log.Printf("Walk: completed by %s, walkId=%s", userID, walkID)
 
 	return c.JSON(http.StatusOK, map[string]string{
 		"message": "walk completed",
@@ -365,10 +413,10 @@ func CancelWalk(c echo.Context) error {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "walk session not found"})
 	}
 
-	requesterID, _ := walkDoc["requesterId"].(string)
-	accepterID, _ := walkDoc["accepterId"].(string)
-	status, _ := walkDoc["status"].(string)
-	if status != "pending" && status != "active" {
+	requesterID := valueAsString(walkDoc["requesterId"])
+	accepterID := valueAsString(walkDoc["accepterId"])
+	status := valueAsString(walkDoc["status"])
+	if status != walkStatusPending && status != walkStatusActive {
 		return c.JSON(http.StatusConflict, map[string]string{"error": "walk cannot be cancelled in current state"})
 	}
 	if userID != requesterID && userID != accepterID {
@@ -376,7 +424,7 @@ func CancelWalk(c echo.Context) error {
 	}
 
 	_, err = updateSupabaseDocument(cfg, "walk_sessions", walkID, map[string]interface{}{
-		"status":  "cancelled",
+		"status":  walkStatusCancelled,
 		"endedAt": time.Now().UTC().Format(time.RFC3339),
 	})
 	if err != nil {
@@ -396,33 +444,36 @@ func CancelWalk(c echo.Context) error {
 		otherUserID = accepterID
 	}
 
-	if otherUserID != "" {
-		go BroadcastToUser(otherUserID, map[string]interface{}{
-			"type":          "walk_cancelled",
-			"walkId":        walkID,
+	requesterName, accepterName := resolveWalkNames(cfg, requesterID, accepterID)
+	event := buildWalkEvent("walk_cancelled", walkID, walkEventOptions{
+		Status:        walkStatusCancelled,
+		RequesterID:   requesterID,
+		RequesterName: requesterName,
+		AccepterID:    accepterID,
+		AccepterName:  accepterName,
+		ActorID:       userID,
+		ActorName:     cancellerName,
+		Extra: map[string]interface{}{
 			"cancelledBy":   userID,
 			"cancellerName": cancellerName,
-		})
+		},
+	})
 
-		go services.SendPushToUser(otherUserID, services.FCMNotification{
-			Title: "? Walk Cancelled",
-			Body:  fmt.Sprintf("%s cancelled the walk session.", cancellerName),
-		}, services.FCMData{
-			"type":   "walk_cancelled",
-			"walkId": walkID,
-		})
+	recipients := make(map[string]bool)
+	if strings.TrimSpace(otherUserID) != "" {
+		recipients[otherUserID] = true
 	}
-
 	invitedIDs := extractStringArray(walkDoc, "invitedIds")
 	for _, invitedID := range invitedIDs {
-		if invitedID != userID {
-			go BroadcastToUser(invitedID, map[string]interface{}{
-				"type":          "walk_cancelled",
-				"walkId":        walkID,
-				"cancelledBy":   userID,
-				"cancellerName": cancellerName,
-			})
+		if strings.TrimSpace(invitedID) != "" && invitedID != userID {
+			recipients[invitedID] = true
 		}
+	}
+	for recipientID := range recipients {
+		notifyWalkEvent(recipientID, services.FCMNotification{
+			Title: "Walk Cancelled",
+			Body:  fmt.Sprintf("%s cancelled the walk session.", cancellerName),
+		}, event)
 	}
 
 	log.Printf("Walk: cancelled by %s, walkId=%s", userID, walkID)
@@ -441,8 +492,14 @@ func GetActiveWalk(c echo.Context) error {
 	docs, _ := querySupabaseDocuments(cfg, "walk_sessions", "requesterId", userID)
 	if doc := pickLatestWalkByStatus(docs, "active", "pending"); doc != nil {
 		doc["role"] = "requester"
+		doc["active"] = true
 		if walkID := valueAsString(doc["$id"]); walkID != "" {
 			doc["walkId"] = walkID
+		}
+		requesterName, accepterName := resolveWalkNames(cfg, userID, valueAsString(doc["accepterId"]))
+		doc["requesterName"] = requesterName
+		if valueAsString(doc["accepterId"]) != "" {
+			doc["accepterName"] = accepterName
 		}
 		return c.JSON(http.StatusOK, doc)
 	}
@@ -450,25 +507,27 @@ func GetActiveWalk(c echo.Context) error {
 	docs, _ = querySupabaseDocuments(cfg, "walk_sessions", "accepterId", userID)
 	if doc := pickLatestWalkByStatus(docs, "active"); doc != nil {
 		doc["role"] = "accepter"
+		doc["active"] = true
 		if walkID := valueAsString(doc["$id"]); walkID != "" {
 			doc["walkId"] = walkID
 		}
+		requesterName, accepterName := resolveWalkNames(cfg, valueAsString(doc["requesterId"]), userID)
+		doc["requesterName"] = requesterName
+		doc["accepterName"] = accepterName
 		return c.JSON(http.StatusOK, doc)
 	}
 
 	inviteDocs, _ := queryPendingWalkInvitesForUser(cfg, userID)
 	if invite := pickLatestInvite(inviteDocs); invite != nil {
 		invite["role"] = "invitee"
+		invite["active"] = true
 		if walkID := valueAsString(invite["$id"]); walkID != "" {
 			invite["walkId"] = walkID
 		}
 		requesterID := valueAsString(invite["requesterId"])
 		if requesterID != "" {
-			if requesterProfile, _ := queryProfileByUserID(cfg, requesterID); requesterProfile != nil {
-				if requesterName, ok := requesterProfile["name"].(string); ok && strings.TrimSpace(requesterName) != "" {
-					invite["requesterName"] = requesterName
-				}
-			}
+			requesterName, _ := resolveWalkNames(cfg, requesterID, "")
+			invite["requesterName"] = requesterName
 		}
 		return c.JSON(http.StatusOK, invite)
 	}

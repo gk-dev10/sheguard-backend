@@ -58,7 +58,7 @@ func UpdateProfile(c echo.Context) error {
 		data["name"] = sgmiddleware.SanitizeString(name)
 	}
 	if input.Phone != nil {
-		phone := strings.TrimSpace(*input.Phone)
+		phone := normalizePhoneInput(*input.Phone)
 		if phone == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "phone cannot be empty"})
 		}

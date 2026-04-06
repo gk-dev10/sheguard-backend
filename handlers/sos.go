@@ -93,10 +93,10 @@ func TriggerSOS(c echo.Context) error {
 			notifData["agoraToken"] = agoraToken
 		}
 
-		// Send push notification
+		// Send push notification via SOS-specific channel (alarm priority)
 		go func(cuid, ctype string) {
-			if err := services.SendPushToUser(cuid, services.FCMNotification{
-				Title: "🆘 SOS Alert!",
+			if err := services.SendSOSPushToUser(cuid, services.FCMNotification{
+				Title: "🚨 SOS ALERT!",
 				Body:  fmt.Sprintf("%s needs help! Tap to view their location.", triggerName),
 			}, notifData); err != nil {
 				log.Printf("SOS: failed to send push to %s: %v", cuid, err)
